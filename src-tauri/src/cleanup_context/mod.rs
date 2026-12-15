@@ -19,6 +19,12 @@ mod platform;
 const FIELD: &str = "${field}";
 const SELECTED: &str = "${selected}";
 const WINDOW: &str = "${window_screenshot}";
+const CURSOR: &str = "<cursor>";
+const INSERTION_RULE: &str = "\n\n<cursor> marks the insertion point in the text box. Return only the text to insert. \
+    Fit the dictation grammatically between both sides, including any necessary leading or trailing spaces. \
+    When continuing a sentence, adjust capitalization and add a connecting word if needed without changing the meaning. \
+    Keep punctuation already present on either side out of your answer. Never repeat the marker or surrounding text. \
+    For example, for 'We sell books<cursor>.' and 'Buy records.', return ' and buy records' without the quotes.";
 
 #[derive(Clone, Copy)]
 struct Sources {
@@ -62,7 +68,23 @@ impl Capture {
                 field: "A line\nwith ${selected}".into(),
                 selected: "with ${output}".into(),
                 png: encode_png(RgbaImage::new(2, 1)),
+                cursor_marked: false,
             }
+        })
+        .unwrap()
+    }
+
+    /// Supply a known insertion point to the HTTP request test without reading the desktop.
+    #[cfg(test)]
+    pub fn at_cursor(settings: &AppSettings, before: &'static str, after: &'static str) -> Self {
+        Self::start_with(settings, move |sources| {
+            assert!(sources.field);
+            let mut context = Context {
+                field: format!("{before}{after}"),
+                ..Context::default()
+            };
+            context.mark_cursor(before.len());
+            context
         })
         .unwrap()
     }
@@ -107,9 +129,36 @@ pub(crate) struct Context {
     pub field: String,
     pub selected: String,
     pub png: Option<String>,
+    cursor_marked: bool,
 }
 
 impl Context {
+    /// Only mark a known, collapsed selection. Leave literal markers in user text alone.
+    fn mark_cursor(&mut self, byte: usize) {
+        if !self.field.is_empty()
+            && self.field.is_char_boundary(byte)
+            && !self.field.contains(CURSOR)
+        {
+            self.field.insert_str(byte, CURSOR);
+            self.cursor_marked = true;
+        }
+    }
+
+    /// Convert a native offset to a Rust byte index. macOS counts UTF-16
+    /// code units, while AT-SPI counts Unicode characters.
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    fn mark_cursor_at_offset(&mut self, mut offset: usize, units: fn(char) -> usize) {
+        let mut chars = self.field.char_indices();
+        while offset > 0 {
+            let Some((_, ch)) = chars.next() else { return };
+            let Some(remaining) = offset.checked_sub(units(ch)) else {
+                return;
+            };
+            offset = remaining;
+        }
+        self.mark_cursor(chars.offset());
+    }
+
     /// Native Apple Intelligence errors can quote the input. HTTP providers
     /// return a sanitized diagnostic from llm_client instead.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -162,6 +211,9 @@ impl Context {
         let mut input = serde_json::json!({ "output": transcript });
         if prompt.contains(FIELD) {
             input["field"] = self.field.as_str().into();
+            if self.cursor_marked {
+                system.push_str(INSERTION_RULE);
+            }
         }
         if prompt.contains(SELECTED) {
             input["selected"] = self.selected.as_str().into();
@@ -194,6 +246,9 @@ impl Context {
             }
         }
         result.push_str(rest);
+        if self.cursor_marked && prompt.contains(FIELD) {
+            result.push_str(INSERTION_RULE);
+        }
         result
     }
 
@@ -241,6 +296,45 @@ fn encode_png(image: RgbaImage) -> Option<String> {
 mod tests {
     use super::*;
     use crate::settings::get_default_settings;
+
+    #[test]
+    fn native_offsets_mark_the_same_unicode_boundary() {
+        let field = "中文🎤. Next";
+        let mut mac = Context {
+            field: field.into(),
+            ..Context::default()
+        };
+        let mut linux = Context {
+            field: field.into(),
+            ..Context::default()
+        };
+        mac.mark_cursor_at_offset(4, char::len_utf16);
+        linux.mark_cursor_at_offset(3, |_| 1);
+        assert_eq!(mac.field, "中文🎤<cursor>. Next");
+        assert_eq!(linux.field, mac.field);
+        let (system, user) = mac.structured("Clean ${output} using ${field}", "hello");
+        assert!(system.contains(INSERTION_RULE));
+        assert!(!system.contains(field));
+        let input: serde_json::Value = serde_json::from_str(&user).unwrap();
+        assert_eq!(input["field"], mac.field);
+        assert_eq!(mac.expand("Clean ${output}", "hello"), "Clean hello");
+    }
+
+    #[test]
+    fn unknown_or_ambiguous_cursor_preserves_the_original_prompt() {
+        for (field, offset) in [("🎤", 1), ("abc", 4), ("<cursor>", 0), ("", 0)] {
+            let mut context = Context {
+                field: field.into(),
+                ..Context::default()
+            };
+            context.mark_cursor_at_offset(offset, char::len_utf16);
+            assert_eq!(context.expand("${field}", ""), field);
+            assert!(!context
+                .structured("${field}", "")
+                .0
+                .contains(INSERTION_RULE));
+        }
+    }
 
     #[test]
     fn only_explicit_sources_are_read() {

@@ -1,6 +1,39 @@
 use super::{Context, Sources, TextUnavailable};
 use accessibility::{AXAttribute, AXUIElement, AXUIElementAttributes};
-use core_foundation::string::CFString;
+use accessibility_sys::{
+    kAXSelectedTextRangeAttribute, kAXValueTypeCFRange, AXValueGetTypeID, AXValueGetValue,
+};
+use core_foundation::{
+    base::{CFRange, TCFType},
+    string::CFString,
+};
+
+/// AXSelectedTextRange is an AXValue containing a UTF-16 range.
+fn cursor_offset(focused: &AXUIElement) -> Option<usize> {
+    let value = focused
+        .attribute(&AXAttribute::new(&CFString::new(
+            kAXSelectedTextRangeAttribute,
+        )))
+        .ok()?;
+    let mut range = CFRange::init(0, 0);
+    // SAFETY: Check the object type before decoding it. AXValueGetValue
+    // only writes a CFRange if the stored value matches the requested type.
+    unsafe {
+        if value.type_of() != AXValueGetTypeID()
+            || !AXValueGetValue(
+                value.as_CFTypeRef().cast_mut().cast(),
+                kAXValueTypeCFRange,
+                std::ptr::addr_of_mut!(range).cast(),
+            )
+        {
+            return None;
+        }
+    }
+    if range.length != 0 {
+        return None;
+    }
+    usize::try_from(range.location).ok()
+}
 
 /// Read both attributes from the same element without sending keystrokes or
 /// disturbing the pasteboard. A selection can also be in a read-only view.
@@ -30,6 +63,9 @@ pub(super) fn read_text(sources: Sources, context: &mut Context) -> Result<(), T
             .and_then(|v| v.downcast_into::<CFString>())
         {
             context.field = text.to_string();
+            if let Some(offset) = cursor_offset(&focused) {
+                context.mark_cursor_at_offset(offset, char::len_utf16);
+            }
         }
     }
     if sources.selected {

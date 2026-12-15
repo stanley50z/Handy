@@ -79,6 +79,7 @@ async fn focused_text(sources: Sources, context: &mut Context) -> Result<(), Tex
                 let Ok(text) = proxies.text().await else {
                     continue;
                 };
+                let selection_count = text.get_n_selections().await.ok();
                 if sources.field
                     && element
                         .get_state()
@@ -86,10 +87,20 @@ async fn focused_text(sources: Sources, context: &mut Context) -> Result<(), Tex
                         .is_ok_and(|s| s.contains(State::Editable))
                 {
                     context.field = text.get_text(0, -1).await.unwrap_or_default();
+                    if selection_count == Some(0) {
+                        if let Some(offset) = text
+                            .caret_offset()
+                            .await
+                            .ok()
+                            .and_then(|n| usize::try_from(n).ok())
+                        {
+                            context.mark_cursor_at_offset(offset, |_| 1);
+                        }
+                    }
                 }
                 if sources.selected {
                     let mut selections = Vec::new();
-                    for i in 0..text.get_n_selections().await.unwrap_or_default() {
+                    for i in 0..selection_count.unwrap_or_default() {
                         if let Ok((start, end)) = text.get_selection(i).await {
                             if let Ok(selection) = text.get_text(start, end).await {
                                 selections.push(selection);
