@@ -1225,6 +1225,33 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_marks_the_cursor_and_preserves_the_leading_space_in_the_reply() {
+        let (url, server) =
+            serve_once(r#"{"choices":[{"message":{"content":" and buy records"}}]}"#);
+        let mut settings = post_process_settings(&url);
+        settings.post_process_prompts[0].prompt = "Field: ${field}\nOutput: ${output}".into();
+        let before = "We sell books";
+        let after = ". The shop opens at noon.";
+        let capture = Capture::at_cursor(&settings, before, after);
+        let result = tauri::async_runtime::block_on(post_process_transcription(
+            &settings,
+            "Buy records.",
+            Some(capture),
+        ));
+        let request = server.join().unwrap();
+        let prompt = request["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("books<cursor>. The shop opens"));
+        assert!(prompt.contains("Return only the text to insert"));
+        let PostProcessOutcome::Done(insert) = result else {
+            panic!("cleanup failed")
+        };
+        assert_eq!(
+            format!("{before}{insert}{after}"),
+            "We sell books and buy records. The shop opens at noon."
+        );
+    }
+
+    #[test]
     fn a_post_processing_reply_is_done() {
         let (url, server) = serve_once(r#"{"choices":[{"message":{"content":"polished"}}]}"#);
         assert_eq!(

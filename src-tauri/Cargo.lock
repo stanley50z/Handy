@@ -2797,6 +2797,7 @@ name = "handy"
 version = "0.10.3"
 dependencies = [
  "accessibility",
+ "accessibility-sys",
  "anyhow",
  "arboard",
  "atspi",
